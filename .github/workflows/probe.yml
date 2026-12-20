@@ -1,0 +1,113 @@
+name: CrossingCams L1 External Probe
+
+on:
+  schedule:
+    # Free unlimited Linux minutes on this PUBLIC monitor repository (0 private-repo quota usage)
+    - cron: '*/5 * * * *'
+    # Monthly heartbeat prevents GitHub's 60-day inactivity auto-disable on scheduled workflows
+    - cron: '0 3 1 * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Probe mode (default | full | failure | recovery)'
+        required: false
+        default: 'default'
+        type: choice
+        options:
+          - default
+          - full
+          - failure
+          - recovery
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crossingcams-public-ops-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    if: github.event.schedule != '0 3 1 * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Checkout monitor script
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Restore cross-run probe state
+        uses: actions/cache/restore@v4
+        with:
+          path: .tmp/ops-probe-state.json
+          key: ops-probe-state-${{ inputs.mode == 'full' && 'full' || 'default' }}-${{ github.run_id }}
+          restore-keys: |
+            ops-probe-state-${{ inputs.mode == 'full' && 'full' || 'default' }}-
+
+      - name: Snapshot previous state hash
+        id: prev-state
+        run: |
+          if [ -f .tmp/ops-probe-state.json ]; then
+            echo "sha=$(sha256sum .tmp/ops-probe-state.json | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          else
+            echo "sha=none" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run L1 ops probe
+        env:
+          SITE_ORIGIN: https://crossingcams.com
+          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+          HEALTHZ_TOKEN: ${{ secrets.HEALTHZ_TOKEN }}
+        run: |
+          if [ "${{ inputs.mode }}" = "failure" ]; then
+            node ops-probe.mjs --simulate-failure
+          elif [ "${{ inputs.mode }}" = "recovery" ]; then
+            node ops-probe.mjs --simulate-recovery
+          elif [ "${{ inputs.mode }}" = "full" ]; then
+            node ops-probe.mjs --full --json --state-file .tmp/ops-probe-state.json --fail-threshold 2 --recover-threshold 2 --reminder-hours 6
+          else
+            node ops-probe.mjs --json --state-file .tmp/ops-probe-state.json --fail-threshold 2 --recover-threshold 2 --reminder-hours 6
+          fi
+
+      - name: Check if probe state changed
+        id: next-state
+        if: always() && inputs.mode != 'failure' && inputs.mode != 'recovery'
+        run: |
+          if [ -f .tmp/ops-probe-state.json ]; then
+            NEXT_SHA=$(sha256sum .tmp/ops-probe-state.json | awk '{print $1}')
+            if [ "$NEXT_SHA" != "${{ steps.prev-state.outputs.sha }}" ]; then
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "changed=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Persist cross-run probe state only when changed
+        if: always() && steps.next-state.outputs.changed == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .tmp/ops-probe-state.json
+          key: ops-probe-state-${{ inputs.mode == 'full' && 'full' || 'default' }}-${{ github.run_id }}
+
+  monthly-heartbeat:
+    if: github.event.schedule == '0 3 1 * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Touch monthly keepalive heartbeat
+        run: |
+          date -u +"%Y-%m-%dT%H:%M:%SZ" > .heartbeat
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .heartbeat
+          git diff --cached --quiet || git commit -m "chore: monthly keepalive heartbeat"
+          git push
