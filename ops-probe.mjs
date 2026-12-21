@@ -89,15 +89,66 @@ function formatWebhookForProvider(rawUrl, payload) {
         : JSON.stringify(payload);
 
   if (host === 'open.feishu.cn' || host === 'open.larksuite.com') {
+    const esc = (v) => String(v).replace(/[\\*_~`<>[\]]/g, (ch) => `\\${ch}`);
     const isRecovered = payload.event === 'alert_recovered';
-    const hasKeyword = baseText.includes('告警') || baseText.includes('新付款');
-    const feishuText = hasKeyword
-      ? baseText
-      : `${isRecovered ? '[CrossingCams 告警恢复]' : '[CrossingCams 告警]'} ${baseText}`;
+    const isReminder = payload.event === 'alert_reminder';
+    const isDrill = payload.scope === 'ops-probe-drill';
+    const severity = typeof payload.severity === 'string' ? payload.severity.toLowerCase() : isRecovered ? 'info' : 'critical';
+    const template = isRecovered ? 'green' : severity === 'warning' ? 'orange' : 'red';
+    const scope = typeof payload.scope === 'string' && payload.scope.trim() ? payload.scope.trim() : 'ops-probe';
+    const ts = typeof payload.timestamp === 'string' ? payload.timestamp.replace('T', ' ').replace(/\.\d+Z$/, ' UTC') : new Date().toISOString();
+    const failures = Array.isArray(payload.failures) ? payload.failures : [];
+    const consecutive = typeof payload.consecutiveFailures === 'number' ? `${payload.consecutiveFailures} 次` : '-';
+    const title = isRecovered
+      ? `[CrossingCams] 告警恢复 · ${isDrill ? '演练' : scope}`
+      : isReminder
+        ? `[CrossingCams] 告警提醒 · ${scope}`
+        : `[CrossingCams] 告警 · ${isDrill ? '演练' : scope}`;
+    const fields = [
+      { label: '探测范围', value: esc(scope) },
+      { label: '状态 / 级别', value: esc(isRecovered ? '已恢复' : severity.toUpperCase()) },
+      { label: isRecovered ? '演练/恢复' : '连续失败', value: esc(isRecovered ? '全部通过' : consecutive) },
+      { label: '探测时间', value: esc(ts) },
+    ];
+    const detail = failures.length > 0
+      ? failures.map((f) => `• ${esc(f)}`).join('\n')
+      : esc(baseText);
+    const elements = [
+      {
+        tag: 'div',
+        fields: fields.map((f) => ({
+          is_short: true,
+          text: { tag: 'lark_md', content: `**${esc(f.label)}**\n${f.value}` },
+        })),
+      },
+      { tag: 'hr' },
+      { tag: 'div', text: { tag: 'lark_md', content: detail } },
+    ];
+    let healthUrl = null;
+    try {
+      if (typeof payload.healthzUrl === 'string') {
+        const u = new URL(payload.healthzUrl);
+        if (u.protocol === 'https:') healthUrl = u.toString();
+      }
+    } catch { /* ignore invalid url */ }
+    if (healthUrl) {
+      elements.push({
+        tag: 'action',
+        actions: [{ tag: 'button', text: { tag: 'plain_text', content: '查看 /healthz' }, url: healthUrl, type: isRecovered ? 'default' : 'danger' }],
+      });
+    }
+    elements.push({ tag: 'note', elements: [{ tag: 'plain_text', content: 'CrossingCams 外部 L1 探针' }] });
     return {
       kind: 'feishu',
       url: parsed.toString(),
-      body: { msg_type: 'text', content: { text: feishuText } },
+      body: {
+        msg_type: 'interactive',
+        card: {
+          config: { wide_screen_mode: true },
+          header: { template, title: { tag: 'plain_text', content: title } },
+          elements,
+        },
+      },
     };
   }
   if ((host === 'discord.com' || host === 'discordapp.com') && parsed.pathname.startsWith('/api/webhooks/')) {
